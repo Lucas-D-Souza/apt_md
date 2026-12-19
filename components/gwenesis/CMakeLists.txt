@@ -1,0 +1,42 @@
+idf_component_register(
+    SRCS
+        "src/bus/gwenesis_bus.c"
+        "src/cpus/M68K/m68kcpu.c"
+        "src/cpus/Z80/Z80.c"
+        "src/io/gwenesis_io.c"
+        "src/savestate/gwenesis_savestate.c"
+        "src/sound/gwenesis_sn76489.c"
+        "src/sound/ym2612.c"
+        "src/sound/z80inst.c"
+        "src/vdp/gwenesis_vdp_gfx.c"
+        "src/vdp/gwenesis_vdp_mem.c"
+    INCLUDE_DIRS
+        "."
+        "src/bus"
+        "src/cpus/M68K"
+        "src/cpus/Z80"
+        "src/io"
+        "src/savestate"
+        "src/sound"
+        "src/vdp"
+    LDFRAGMENTS
+        "linker.lf"
+)
+
+target_compile_options(${COMPONENT_LIB} PRIVATE
+    -DRETRO_GO=1
+    -DNDEBUG
+    -O3
+    -fjump-tables
+    -ftree-switch-conversion
+    -Wno-incompatible-pointer-types
+    -Wno-unused-function
+    -Wno-unused-variable
+    -Wno-unused-but-set-variable
+    -Wno-sign-compare
+    -Wno-maybe-uninitialized
+    -Wno-implicit-fallthrough
+    -Wno-misleading-indentation
+    -Wno-format
+    -Wno-pointer-sign
+)

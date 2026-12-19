@@ -1,0 +1,33 @@
+# Build e artefatos ESP-IDF
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+*.bin
+*.elf
+*.map
+
+# IDE e ambiente local
+.vscode/
+.cache/
+*.swp
+*~
+
+# Segredos e chaves
+.env
+*.env
+*.pem
+*.key
+*id_rsa*
+*id_ed25519*
+*secrets*
+
+# ROMs e saves de teste
+*.nes
+*.gb
+*.gbc
+*.sms
+*.gg
+*.pce
+*.sav
+*.sta

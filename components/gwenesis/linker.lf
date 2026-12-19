@@ -1,0 +1,4 @@
+[mapping:gwenesis]
+archive: libgwenesis.a
+entries:
+    * (extram_bss)
