@@ -729,27 +729,21 @@ void draw_sprites_over_planes(int line)
     int sidx = 0, num_sprites = 0, num_pixels = 0;
     for (int i = 0; (i < SPRITE_TABLE_SIZE) && sidx < (SPRITE_TABLE_SIZE); ++i)
     {
-        uint8_t *table = start_table + sidx*8;
-        uint8_t *cache = SAT_CACHE + sidx*8;
-        //uint8_t *cache = start_table + sidx*8;
-        
+        uint8_t *cache = SAT_CACHE + sidx * 8;
 
-        int sy = ((cache[0] & 0x3) << 8) | cache[1];
-        int sx = ((table[6] & 0x3) << 8) | table[7];
-        uint16_t name = (table[4] << 8) | table[5];
-
-
-        int sh = BITS(cache[2], 0, 2) + 1;
+        int sy   = (((cache[0] & 0x3) << 8) | cache[1]) - 128;
+        int sh   = BITS(cache[2], 0, 2) + 1;
         int link = BITS(cache[3], 0, 7);
 
-        int isflipv = table[4] & 0x10;
-        int isfliph = table[4] & 0x8;
-
-        int sw = BITS(table[2], 2, 2) + 1;
-
-        sy -= 128;
-        if ((line >= sy) && (line < sy+sh*8))
+        if ((line >= sy) && (line < sy + sh * 8))
         {
+            uint8_t *table = start_table + sidx * 8;
+            int sx         = ((table[6] & 0x3) << 8) | table[7];
+            uint16_t name  = (table[4] << 8) | table[5];
+            int isflipv    = table[4] & 0x10;
+            int isfliph    = table[4] & 0x8;
+            int sw         = BITS(table[2], 2, 2) + 1;
+
             // Sprite masking: a sprite on column 0 masks
             // any lower-priority sprite, but with the following conditions
             //   * it only works from the second visible sprite on each line

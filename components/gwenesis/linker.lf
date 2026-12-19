@@ -1,4 +1,5 @@
 [mapping:gwenesis]
 archive: libgwenesis.a
 entries:
-    * (extram_bss)
+    gwenesis_bus (extram_bss)
+    ym2612 (extram_bss)

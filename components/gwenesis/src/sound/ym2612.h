@@ -27,6 +27,10 @@ extern void YM2612ResetChip(void);
 extern void YM2612Write(unsigned int a, unsigned int v, int target);
 extern void ym2612_run(int target);
 extern unsigned int YM2612Read(int target);
+extern void YM2612Write_Direct(unsigned int a, unsigned int v, int target);
+extern void YM2612_SyncShadowFromChip(void);
+extern void YM2612_ShadowAdvance(int target);
+extern void YM2612_ShadowEndFrame(int end_clock);
 
 #if 0
 extern int YM2612LoadContext(unsigned char *state);

@@ -31,6 +31,7 @@ __license__ = "GPLv3"
 #include "gwenesis_vdp.h"
 #include "gwenesis_sn76489.h"
 #include "gwenesis_savestate.h"
+#include "esp_attr.h"
 
 #if GNW_TARGET_MARIO !=0 || GNW_TARGET_ZELDA!=0
   #pragma GCC optimize("Ofast")
@@ -65,7 +66,7 @@ unsigned char *M68K_RAM=(void *)(uint32_t)(0); // 68K RAM
 #else
 
 unsigned char *ROM_DATA; // 68K Main Program (uncompressed)
-unsigned char M68K_RAM[MAX_RAM_SIZE];    // 68K RAM
+EXT_RAM_BSS_ATTR unsigned char M68K_RAM[MAX_RAM_SIZE];    // 68K RAM
 #endif
 
 
@@ -182,7 +183,7 @@ void power_on() {
 //     gwenesis_SN76489_Init(3579545, GWENESIS_AUDIO_BUFFER_LENGTH_NTSC*60,AUDIO_FREQ_DIVISOR);
 //   }
   
-  gwenesis_SN76489_Init(3579545, 888*60,AUDIO_FREQ_DIVISOR);
+  gwenesis_SN76489_Init(3579545, 444 * 60, AUDIO_FREQ_DIVISOR * 2);
 
 }
 

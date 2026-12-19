@@ -218,7 +218,7 @@ if ( sn76489_clock >= target) return;
     sn76489_index = sn76489_prev_index;
   }
 }
-void gwenesis_SN76489_Write(int data, int target)
+void gwenesis_SN76489_Write_Direct(int data, int target)
 {
   if (GWENESIS_AUDIO_ACCURATE == 1)
     gwenesis_SN76489_run(target);
@@ -252,6 +252,18 @@ void gwenesis_SN76489_Write(int data, int target)
         gwenesis_SN76489.NoiseFreq=0x10<<(gwenesis_SN76489.Registers[6]&0x3);     /* set noise signal generator frequency */
 		break;
     }
+}
+
+extern int  md_audio_async_enabled(void);
+extern void md_audio_enqueue_psg(int data, int target);
+
+void gwenesis_SN76489_Write(int data, int target)
+{
+  if (md_audio_async_enabled()) {
+    md_audio_enqueue_psg(data, target);
+    return;
+  }
+  gwenesis_SN76489_Write_Direct(data, target);
 }
 
 void gwenesis_sn76489_save_state() {

@@ -10,10 +10,12 @@
 #include <vector>
 
 #include "esp_attr.h"
+#include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "lvgl.h"
 
@@ -56,8 +58,8 @@ constexpr uint32_t    kAccentDark  = 0x047857;
 constexpr uint32_t    kAccentLight = 0x34D399;
 
 // Downsample 2:1 limpo sobre a taxa nativa 53267 Hz -> 26633 Hz estereo
-constexpr uint32_t kAudioRate      = GWENESIS_AUDIO_FREQ_NTSC / 2; // 26633 Hz
-constexpr int      kMaxStereoFrames = kAudioRawMax / 2;            // 600 frames
+constexpr uint32_t kAudioRate       = GWENESIS_AUDIO_FREQ_NTSC / 2; // 26633 Hz
+constexpr int      kMaxStereoFrames = kAudioRawMax / 2;             // 600 frames
 
 // Geometria Retrato: 384x270 (H40 = 6/5 exato, H32 = 3/2 exato, coordenadas pares p/ CO5300)
 constexpr int kPortW       = 384;
@@ -91,6 +93,27 @@ struct RomEntry {
     std::string filename;
     std::string display_name;
     std::string full_path;
+};
+
+// Fila assincrona de eventos YM2612 + SN76489 (Core 0 grava -> Core 1 sintetiza)
+constexpr int     kMaxAudioEvents = 4096;
+constexpr uint8_t kAudEvtYm       = 0;
+constexpr uint8_t kAudEvtPsg      = 1;
+
+struct AudioEvent {
+    int32_t target;
+    uint8_t type;
+    uint8_t addr;
+    uint8_t val;
+    uint8_t pad;
+};
+
+struct AudioFrameJob {
+    AudioEvent *events    = nullptr;
+    int         count     = 0;
+    int         end_clock = 0;
+    int         vol_pct   = 75;
+    bool        active    = true;
 };
 
 // Tabelas de mapeamento Y e transposicao em DRAM (evita cache thrashing na PSRAM)
@@ -138,6 +161,15 @@ std::atomic<uint8_t>  s_pad_state{0}; // bit i = enum gwenesis_bus_pad_button (1
 TaskHandle_t          s_emu_task   = nullptr;
 TaskHandle_t          s_video_task = nullptr;
 TaskHandle_t          s_input_task = nullptr;
+TaskHandle_t          s_audio_task = nullptr;
+
+AudioFrameJob         s_aud_jobs[2];
+std::atomic<bool>     s_aud_slot_busy[2]{};
+std::atomic<bool>     s_audio_async{false};
+int                   s_cur_aud_write_slot = 0;
+QueueHandle_t         s_aud_queue          = nullptr;
+std::atomic<uint64_t> s_aud_c1_cyc{0};
+std::atomic<int>      s_aud_c1_frames{0};
 
 // Savestate I/O
 FILE *s_savestate_fp     = nullptr;
@@ -202,8 +234,14 @@ bool md_load_state_file(const char *path)
     gwenesis_load_state();
     fclose(s_savestate_fp);
     s_savestate_fp = nullptr;
-    if (s_savestate_errors == 0) return true;
+    if (s_savestate_errors == 0) {
+        YM2612_SyncShadowFromChip();
+        return true;
+    }
+    bool prev_async = s_audio_async.exchange(false, std::memory_order_acq_rel);
     reset_emulation();
+    YM2612_SyncShadowFromChip();
+    s_audio_async.store(prev_async, std::memory_order_release);
     return false;
 }
 
@@ -464,6 +502,14 @@ void pause_emu_sync(void)
             ESP_LOGW(kTag, "Timeout aguardando emu_task pausar");
         }
     }
+    if (s_audio_task) {
+        int waited = 0;
+        while ((s_aud_slot_busy[0].load(std::memory_order_acquire) ||
+                s_aud_slot_busy[1].load(std::memory_order_acquire)) && waited < 400) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            waited += 5;
+        }
+    }
     if (s_video_task) {
         int waited = 0;
         while ((s_video_busy.load(std::memory_order_acquire) ||
@@ -541,7 +587,7 @@ void open_pause_menu(void)
 }
 
 // ============================================================
-// TASKS: TOUCH + ESP-NOW (CORE 0) E EMULACAO + AUDIO (CORE 0)
+// TASKS: TOUCH/ESP-NOW (CORE 0), AUDIO (CORE 1) E EMULACAO (CORE 0)
 // ============================================================
 void input_poll_task_fn(void *)
 {
@@ -647,18 +693,102 @@ inline int16_t IRAM_ATTR apply_soft_gain(int32_t sample, int32_t gain_q8)
     return static_cast<int16_t>(s);
 }
 
+void audio_task_fn(void *)
+{
+    int slot = 0;
+    while (s_running.load(std::memory_order_acquire)) {
+        if (xQueueReceive(s_aud_queue, &slot, pdMS_TO_TICKS(50)) != pdTRUE) {
+            continue;
+        }
+        if (slot < 0 || slot > 1) continue;
+
+        AudioFrameJob &job = s_aud_jobs[slot];
+        uint32_t c0 = esp_cpu_get_cycle_count();
+
+        const bool aud_active = job.active;
+        const int  end_clk    = job.end_clock;
+        const int  n_ev       = job.count;
+
+        ym2612_clock  = aud_active ? 0 : 0x1000000;
+        ym2612_index  = 0;
+        sn76489_clock = aud_active ? 0 : 0x1000000;
+        sn76489_index = 0;
+
+        for (int i = 0; i < n_ev; i++) {
+            const AudioEvent &ev = job.events[i];
+            int t = ev.target;
+            if (t < 0) t = 0;
+            else if (t > end_clk) t = end_clk;
+
+            if (ev.type == kAudEvtYm) {
+                if (aud_active && (ev.addr & 1U) && t > ym2612_clock) ym2612_run(t);
+                YM2612Write_Direct(ev.addr, ev.val, t);
+            } else {
+                if (aud_active && t > sn76489_clock) gwenesis_SN76489_run(t);
+                gwenesis_SN76489_Write_Direct(ev.val, t);
+            }
+
+        }
+
+        if (aud_active) {
+            ym2612_run(end_clk);
+            gwenesis_SN76489_run(end_clk);
+        }
+
+        uint32_t c1 = esp_cpu_get_cycle_count();
+        s_aud_c1_cyc.fetch_add(static_cast<uint32_t>(c1 - c0), std::memory_order_relaxed);
+        s_aud_c1_frames.fetch_add(1, std::memory_order_relaxed);
+
+        if (aud_active && s_audio_buf) {
+            int n_ym  = std::min(ym2612_index,  kAudioRawMax);
+            int n_psg = std::min(sn76489_index, kAudioRawMax);
+            int n_raw = std::max(n_ym, n_psg);
+            if (n_ym < n_raw)  memset(gwenesis_ym2612_buffer  + n_ym,  0, (n_raw - n_ym)  * sizeof(int16_t));
+            if (n_psg < n_raw) memset(gwenesis_sn76489_buffer + n_psg, 0, (n_raw - n_psg) * sizeof(int16_t));
+
+            const int out_frames = std::min(n_raw, kMaxStereoFrames);
+            const int32_t gain_q8 = (job.vol_pct * 3 * 256) / 100; // 100% = 3.0x c/ soft-clipper
+
+            for (int f = 0; f < out_frames; f++) {
+                int32_t fm  = static_cast<int32_t>(gwenesis_ym2612_buffer[f]);
+                int32_t psg = static_cast<int32_t>(gwenesis_sn76489_buffer[f]);
+                int32_t mix = fm + (psg >> 1); // PSG a -6dB relativo ao FM (ja em 26633 Hz)
+                int16_t s   = apply_soft_gain(mix, gain_q8);
+                s_audio_buf[f * 2 + 0] = s;
+                s_audio_buf[f * 2 + 1] = s;
+            }
+
+            if (out_frames > 0) {
+                emu_hal::audio_write(s_audio_buf,
+                                     static_cast<size_t>(out_frames) * 2 * sizeof(int16_t),
+                                     25);
+            }
+        }
+
+        s_aud_slot_busy[slot].store(false, std::memory_order_release);
+    }
+
+    s_aud_slot_busy[0].store(false, std::memory_order_release);
+    s_aud_slot_busy[1].store(false, std::memory_order_release);
+    s_audio_task = nullptr;
+    vTaskDelete(nullptr);
+}
+
 void emu_task_fn(void *)
 {
     int      write_idx         = 0;
+    int      aud_slot          = 0;
     int64_t  next_frame_us     = esp_timer_get_time();
     int64_t  stat_start_us     = next_frame_us;
     int64_t  stat_skip_us      = 0;
     int64_t  stat_draw_us      = 0;
-    int64_t  stat_aud_us       = 0;
     int      stat_skip_frames  = 0;
     int      stat_drawn_frames = 0;
     int      consecutive_skips = 0;
     uint32_t yield_ctr         = 0;
+    uint64_t cyc_m68k          = 0;
+    uint64_t cyc_z80           = 0;
+    uint64_t cyc_vdp           = 0;
 
     while (s_running.load(std::memory_order_acquire)) {
         if (s_paused.load(std::memory_order_acquire)) {
@@ -666,16 +796,38 @@ void emu_task_fn(void *)
             vTaskDelay(pdMS_TO_TICKS(15));
             next_frame_us = esp_timer_get_time();
             stat_start_us = next_frame_us;
-            stat_skip_us = stat_draw_us = stat_aud_us = 0;
+            stat_skip_us = stat_draw_us = 0;
             stat_skip_frames = stat_drawn_frames = 0;
+            cyc_m68k = cyc_z80 = cyc_vdp = 0;
+            s_aud_c1_cyc.store(0, std::memory_order_relaxed);
+            s_aud_c1_frames.store(0, std::memory_order_relaxed);
             continue;
         }
         s_emu_is_paused.store(false, std::memory_order_release);
 
         if (s_reset_req.exchange(false, std::memory_order_acq_rel)) {
+            while (s_aud_slot_busy[0].load(std::memory_order_acquire) ||
+                   s_aud_slot_busy[1].load(std::memory_order_acquire)) {
+                vTaskDelay(1);
+            }
+            s_audio_async.store(false, std::memory_order_release);
             reset_emulation();
+            YM2612_SyncShadowFromChip();
+            s_audio_async.store(true, std::memory_order_release);
             next_frame_us = esp_timer_get_time();
         }
+
+        // Garante que o slot de eventos de audio esteja livre antes de gravar o proximo frame
+        while (s_aud_slot_busy[aud_slot].load(std::memory_order_acquire) &&
+               s_running.load(std::memory_order_acquire) &&
+               !s_paused.load(std::memory_order_acquire)) {
+            vTaskDelay(1);
+        }
+        if (!s_running.load(std::memory_order_acquire) || s_paused.load(std::memory_order_acquire)) {
+            continue;
+        }
+        s_aud_jobs[aud_slot].count = 0;
+        s_cur_aud_write_slot       = aud_slot;
 
         // Atualiza estado do pad antes do frame
         gwenesis_io_get_buttons();
@@ -689,7 +841,7 @@ void emu_task_fn(void *)
         if (draw_frame) consecutive_skips = 0;
         else            consecutive_skips++;
 
-        // 2. Executa 1 frame do Mega Drive (M68K + Z80 + VDP + YM2612 + SN76489)
+        // 2. Executa 1 frame do Mega Drive (M68K + Z80 + VDP; audio gravado p/ Core 1)
         const bool pal             = (REG1_PAL != 0);
         const int  lines_per_frame = pal ? LINES_PER_FRAME_PAL : LINES_PER_FRAME_NTSC;
         const int64_t frame_us     = pal ? 20000LL : 16667LL;
@@ -704,26 +856,25 @@ void emu_task_fn(void *)
         const bool aud_active = s_audio_on.load(std::memory_order_relaxed) &&
                                 (s_volume_pct.load(std::memory_order_relaxed) > 0);
 
-        system_clock  = 0;
-        zclk          = 0;
-        ym2612_clock  = aud_active ? 0 : 0x1000000;
-        ym2612_index  = 0;
-        sn76489_clock = aud_active ? 0 : 0x1000000;
-        sn76489_index = 0;
-        scan_line     = 0;
+        system_clock = 0;
+        zclk         = 0;
+        scan_line    = 0;
 
         while (scan_line < lines_per_frame) {
+            uint32_t c0 = esp_cpu_get_cycle_count();
             m68k_run(system_clock + VDP_CYCLES_PER_LINE);
+            uint32_t c1 = esp_cpu_get_cycle_count();
             z80_run(system_clock + VDP_CYCLES_PER_LINE);
-
-            if (GWENESIS_AUDIO_ACCURATE == 0 && aud_active) {
-                gwenesis_SN76489_run(system_clock + VDP_CYCLES_PER_LINE);
-                ym2612_run(system_clock + VDP_CYCLES_PER_LINE);
-            }
+            uint32_t c2 = esp_cpu_get_cycle_count();
 
             if (draw_frame && scan_line < screen_height) {
                 gwenesis_vdp_render_line(scan_line);
             }
+            uint32_t c3 = esp_cpu_get_cycle_count();
+
+            cyc_m68k += static_cast<uint32_t>(c1 - c0);
+            cyc_z80  += static_cast<uint32_t>(c2 - c1);
+            cyc_vdp  += static_cast<uint32_t>(c3 - c2);
 
             if ((scan_line == 0) || (scan_line > screen_height)) {
                 hint_counter = REG10_LINE_COUNTER;
@@ -755,12 +906,8 @@ void emu_task_fn(void *)
             system_clock += VDP_CYCLES_PER_LINE;
         }
 
-        if (GWENESIS_AUDIO_ACCURATE == 1 && aud_active) {
-            gwenesis_SN76489_run(system_clock);
-            ym2612_run(system_clock);
-        }
-
         m68k.cycles -= system_clock;
+        YM2612_ShadowEndFrame(system_clock);
         int64_t t1 = esp_timer_get_time();
 
         // 3. Snapshot da paleta (BE) + entrega framebuffer p/ Core 1
@@ -781,55 +928,42 @@ void emu_task_fn(void *)
             stat_skip_frames++;
         }
 
-        // 4. Mixagem YM2612 + SN76489 com downsample 2:1 (26633 Hz estereo) + soft-clipper
-        int vol = s_volume_pct.load(std::memory_order_relaxed);
-        if (aud_active && s_audio_buf) {
-            int n_ym  = std::min(ym2612_index,  kAudioRawMax);
-            int n_psg = std::min(sn76489_index, kAudioRawMax);
-            int n_raw = std::max(n_ym, n_psg);
-            if (n_ym < n_raw)  memset(gwenesis_ym2612_buffer  + n_ym,  0, (n_raw - n_ym)  * sizeof(int16_t));
-            if (n_psg < n_raw) memset(gwenesis_sn76489_buffer + n_psg, 0, (n_raw - n_psg) * sizeof(int16_t));
-
-            const int out_frames = std::min(n_raw / 2, kMaxStereoFrames);
-            const int32_t gain_q8 = (vol * 3 * 256) / 100; // 100% = 3.0x c/ soft-clipper
-
-            for (int f = 0; f < out_frames; f++) {
-                int i = f * 2;
-                int32_t fm  = static_cast<int32_t>(gwenesis_ym2612_buffer[i]) +
-                              static_cast<int32_t>(gwenesis_ym2612_buffer[i + 1]);
-                int32_t psg = static_cast<int32_t>(gwenesis_sn76489_buffer[i]) +
-                              static_cast<int32_t>(gwenesis_sn76489_buffer[i + 1]);
-                int32_t mix = (fm + (psg >> 1)) >> 1; // Media 2:1 com PSG a -6dB relativo ao FM
-                int16_t s   = apply_soft_gain(mix, gain_q8);
-                s_audio_buf[f * 2 + 0] = s;
-                s_audio_buf[f * 2 + 1] = s;
-            }
-            if (out_frames > 0) {
-                emu_hal::audio_write(s_audio_buf,
-                                     static_cast<size_t>(out_frames) * 2 * sizeof(int16_t),
-                                     25);
-            }
+        // 4. Despacha eventos YM2612 + SN76489 para a task de audio no Core 1
+        s_aud_jobs[aud_slot].end_clock = system_clock;
+        s_aud_jobs[aud_slot].active    = aud_active;
+        s_aud_jobs[aud_slot].vol_pct   = s_volume_pct.load(std::memory_order_relaxed);
+        s_aud_slot_busy[aud_slot].store(true, std::memory_order_release);
+        if (xQueueSend(s_aud_queue, &aud_slot, pdMS_TO_TICKS(50)) != pdTRUE) {
+            s_aud_slot_busy[aud_slot].store(false, std::memory_order_release);
+        } else {
+            aud_slot ^= 1;
         }
         int64_t t2 = esp_timer_get_time();
-        stat_aud_us += (t2 - t1);
 
         int total_frames = stat_skip_frames + stat_drawn_frames;
         if (t2 - stat_start_us >= 3000000LL) {
             int64_t elapsed_ms = (t2 - stat_start_us) / 1000;
             if (elapsed_ms > 0 && total_frames > 0) {
-                double skip_ms = stat_skip_frames  ? static_cast<double>(stat_skip_us) / (stat_skip_frames * 1000.0)  : 0.0;
-                double draw_ms = stat_drawn_frames ? static_cast<double>(stat_draw_us) / (stat_drawn_frames * 1000.0) : 0.0;
-                double aud_ms  = static_cast<double>(stat_aud_us) / (total_frames * 1000.0);
-                ESP_LOGI(kTag, "Perf: sim=%d fps, draw=%d fps, skip=%.1f ms, draw=%.1f ms, aud=%.1f ms (%dx%d land=%d)",
+                double   skip_ms = stat_skip_frames  ? static_cast<double>(stat_skip_us) / (stat_skip_frames * 1000.0)  : 0.0;
+                double   draw_ms = stat_drawn_frames ? static_cast<double>(stat_draw_us) / (stat_drawn_frames * 1000.0) : 0.0;
+                double   m68k_ms = static_cast<double>(cyc_m68k) / (total_frames * 240000.0);
+                double   z80_ms  = static_cast<double>(cyc_z80)  / (total_frames * 240000.0);
+                double   vdp_ms  = stat_drawn_frames ? static_cast<double>(cyc_vdp) / (stat_drawn_frames * 240000.0) : 0.0;
+                uint64_t c1_cyc  = s_aud_c1_cyc.exchange(0, std::memory_order_relaxed);
+                int      c1_fr   = s_aud_c1_frames.exchange(0, std::memory_order_relaxed);
+                double   c1_ms   = c1_fr ? static_cast<double>(c1_cyc) / (c1_fr * 240000.0) : 0.0;
+
+                ESP_LOGI(kTag, "Perf: sim=%d draw=%d fps | 68k=%.1f z80=%.1f vdp=%.1f c1aud=%.1f | skip=%.1f draw=%.1f ms (land=%d)",
                          static_cast<int>((total_frames * 1000LL) / elapsed_ms),
                          static_cast<int>((stat_drawn_frames * 1000LL) / elapsed_ms),
-                         skip_ms, draw_ms, aud_ms,
-                         screen_width, screen_height,
+                         m68k_ms, z80_ms, vdp_ms, c1_ms,
+                         skip_ms, draw_ms,
                          s_landscape.load() ? 1 : 0);
             }
             stat_start_us = t2;
-            stat_skip_us = stat_draw_us = stat_aud_us = 0;
+            stat_skip_us = stat_draw_us = 0;
             stat_skip_frames = stat_drawn_frames = 0;
+            cyc_m68k = cyc_z80 = cyc_vdp = 0;
         }
 
         // 5. Pacing + yield garantido p/ IDLE0 / ESP-NOW
@@ -1141,9 +1275,14 @@ void stop_game_session(void)
     s_paused.store(false, std::memory_order_release);
     if (s_video_task) xTaskNotifyGive(s_video_task);
 
-    while (s_emu_task || s_video_task || s_input_task) {
+    while (s_emu_task || s_video_task || s_audio_task || s_input_task) {
         vTaskDelay(pdMS_TO_TICKS(15));
     }
+
+    s_audio_async.store(false, std::memory_order_release);
+    if (s_aud_queue) xQueueReset(s_aud_queue);
+    s_aud_slot_busy[0].store(false, std::memory_order_release);
+    s_aud_slot_busy[1].store(false, std::memory_order_release);
 
     emu_hal::display_pause_lvgl(false);
     emu_hal::audio_stop();
@@ -1172,6 +1311,9 @@ bool start_game_session(const RomEntry &rom)
     s_blit_idx.store(-1);
     s_pad_state.store(0);
     s_clear_screen_req.store(false);
+    s_audio_async.store(false, std::memory_order_release);
+    s_aud_c1_cyc.store(0, std::memory_order_relaxed);
+    s_aud_c1_frames.store(0, std::memory_order_relaxed);
     s_last_land_w = 0;
 
     // Aloca buffers de video 8-bit em PSRAM (+320 bytes de margem p/ overdraw H32)
@@ -1204,9 +1346,21 @@ bool start_game_session(const RomEntry &rom)
                 heap_caps_calloc(kDmaBufPixels, sizeof(uint16_t),
                                  MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
         }
+        if (!s_aud_jobs[i].events) {
+            s_aud_jobs[i].events = static_cast<AudioEvent *>(
+                heap_caps_malloc(kMaxAudioEvents * sizeof(AudioEvent),
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+        s_aud_jobs[i].count = 0;
+        s_aud_slot_busy[i].store(false, std::memory_order_release);
     }
 
-    if (!s_md_fb[0] || !s_md_fb[1] || !VRAM || !s_audio_buf || !s_dma_buf[0] || !s_dma_buf[1]) {
+    if (!s_aud_queue) s_aud_queue = xQueueCreate(2, sizeof(int));
+    else              xQueueReset(s_aud_queue);
+
+    if (!s_md_fb[0] || !s_md_fb[1] || !VRAM || !s_audio_buf ||
+        !s_dma_buf[0] || !s_dma_buf[1] ||
+        !s_aud_jobs[0].events || !s_aud_jobs[1].events || !s_aud_queue) {
         ESP_LOGE(kTag, "Memoria insuficiente para buffers de video/audio/VRAM");
         return false;
     }
@@ -1259,6 +1413,7 @@ bool start_game_session(const RomEntry &rom)
         s_core_powered = true;
     }
     reset_emulation();
+    YM2612_SyncShadowFromChip();
 
     emu_hal::audio_set_boost(100); // Ganho + soft-clipper aplicados direto no mixer FM+PSG
     emu_hal::audio_start(kAudioRate);
@@ -1267,16 +1422,19 @@ bool start_game_session(const RomEntry &rom)
     emu_hal::ext_pad_set_status("MD", false);
 
     s_paused.store(true, std::memory_order_release);
+    s_audio_async.store(true, std::memory_order_release);
     s_running.store(true, std::memory_order_release);
 
-    // Core 1 exclusivo p/ display/QSPI; Core 0 p/ input (prio 6) e emulacao (prio 2)
+    // Core 1: audio YM2612/PSG (prio 5) + video (prio 4)
+    // Core 0: input (prio 6) + emulacao 68K/Z80/VDP (prio 2)
     BaseType_t ok_inp = xTaskCreatePinnedToCore(input_poll_task_fn, "md_input", 3072, nullptr, 6, &s_input_task, 0);
-    BaseType_t ok_vid = xTaskCreatePinnedToCore(video_task_fn,      "md_video", 4096, nullptr, 5, &s_video_task, 1);
+    BaseType_t ok_vid = xTaskCreatePinnedToCore(video_task_fn,      "md_video", 4096, nullptr, 4, &s_video_task, 1);
+    BaseType_t ok_aud = xTaskCreatePinnedToCore(audio_task_fn,      "md_audio", 4096, nullptr, 5, &s_audio_task, 1);
     BaseType_t ok_emu = xTaskCreatePinnedToCore(emu_task_fn,        "md_emu",   8192, nullptr, 2, &s_emu_task,   0);
 
-    if (ok_inp != pdPASS || ok_vid != pdPASS || ok_emu != pdPASS) {
-        ESP_LOGE(kTag, "Falha ao criar tasks (inp=%d vid=%d emu=%d, interno=%u B)",
-                 (int)ok_inp, (int)ok_vid, (int)ok_emu,
+    if (ok_inp != pdPASS || ok_vid != pdPASS || ok_aud != pdPASS || ok_emu != pdPASS) {
+        ESP_LOGE(kTag, "Falha ao criar tasks (inp=%d vid=%d aud=%d emu=%d, interno=%u B)",
+                 (int)ok_inp, (int)ok_vid, (int)ok_aud, (int)ok_emu,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
         stop_game_session();
         return false;
@@ -1299,6 +1457,35 @@ bool start_game_session(const RomEntry &rom)
 // CALLBACKS EXIGIDOS PELO GWENESIS (extern "C")
 // ============================================================
 extern "C" {
+
+int md_audio_async_enabled(void)
+{
+    return s_audio_async.load(std::memory_order_relaxed) ? 1 : 0;
+}
+
+void md_audio_enqueue_ym(unsigned int a, unsigned int v, int target)
+{
+    AudioFrameJob &job = s_aud_jobs[s_cur_aud_write_slot];
+    if (job.count < kMaxAudioEvents) {
+        AudioEvent &ev = job.events[job.count++];
+        ev.target = target;
+        ev.type   = kAudEvtYm;
+        ev.addr   = static_cast<uint8_t>(a & 0x3U);
+        ev.val    = static_cast<uint8_t>(v & 0xFFU);
+    }
+}
+
+void md_audio_enqueue_psg(int data, int target)
+{
+    AudioFrameJob &job = s_aud_jobs[s_cur_aud_write_slot];
+    if (job.count < kMaxAudioEvents) {
+        AudioEvent &ev = job.events[job.count++];
+        ev.target = target;
+        ev.type   = kAudEvtPsg;
+        ev.addr   = 0;
+        ev.val    = static_cast<uint8_t>(data & 0xFFU);
+    }
+}
 
 typedef struct {
     char     key[28];

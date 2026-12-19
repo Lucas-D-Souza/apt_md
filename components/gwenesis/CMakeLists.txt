@@ -19,14 +19,12 @@ idf_component_register(
         "src/savestate"
         "src/sound"
         "src/vdp"
-    LDFRAGMENTS
-        "linker.lf"
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE
     -DRETRO_GO=1
     -DNDEBUG
-    -O3
+    -O2
     -fjump-tables
     -ftree-switch-conversion
     -Wno-incompatible-pointer-types

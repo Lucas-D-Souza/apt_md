@@ -139,6 +139,7 @@
 #include "ym2612.h"
 #include "gwenesis_bus.h"
 #include "gwenesis_savestate.h"
+#include "esp_attr.h"
 
 typedef uint32_t UINT32;
 typedef uint16_t UINT16;
@@ -206,12 +207,12 @@ void ym_log(const char *subs, const char *fmt, ...) {
 *   TL_RES_LEN - sinus resolution (X axis)
 */
 #define TL_TAB_LEN (13*2*TL_RES_LEN)
-static signed int tl_tab[TL_TAB_LEN];
+static EXT_RAM_BSS_ATTR signed int tl_tab[TL_TAB_LEN];
 
 #define ENV_QUIET    (TL_TAB_LEN>>3)
 
 /* sin waveform table in 'decibel' scale */
-static unsigned int sin_tab[SIN_LEN] ;
+static EXT_RAM_BSS_ATTR unsigned int sin_tab[SIN_LEN] ;
 
 /* sustain level table (3dB per step) */
 /* bit0, bit1, bit2, bit3, bit4, bit5, bit6 */
@@ -506,7 +507,7 @@ static const UINT8 lfo_pm_output[7*8][8]={
 
 /* all 128 LFO PM waveforms */
 #if GW_TARGET
-static UINT8 lfo_pm_table[128*8*16];  /* 128 combinations of 7 bits meaningful (of F-NUMBER), 8 LFO depths, 32 LFO output levels per one depth */
+static EXT_RAM_BSS_ATTR UINT8 lfo_pm_table[128*8*16];  /* 128 combinations of 7 bits meaningful (of F-NUMBER), 8 LFO depths, 32 LFO output levels per one depth */
 #else
 static INT32 lfo_pm_table[128*8*32] ;  /* 128 combinations of 7 bits meaningful (of F-NUMBER), 8 LFO depths, 32 LFO output levels per one depth */
 #endif
@@ -811,7 +812,7 @@ INLINE void INTERNAL_TIMER_A()
 {
   if (ym2612.OPN.ST.mode & 0x01)
   {
-    ym2612.OPN.ST.TAC--;
+    ym2612.OPN.ST.TAC -= 2;
     if (ym2612.OPN.ST.TAC <= 0)
     {
       /* set status (if enabled) */
@@ -1065,13 +1066,10 @@ INLINE void advance_lfo()
 {
   if (ym2612.OPN.lfo_timer_overflow)   /* LFO enabled ? */
   {
-    /* increment LFO timer (every samples) */
-    ym2612.OPN.lfo_timer ++;
-
-    /* when LFO is enabled, one level will last for 108, 77, 71, 67, 62, 44, 8 or 5 samples */
+    ym2612.OPN.lfo_timer += 2;
     if (ym2612.OPN.lfo_timer >= ym2612.OPN.lfo_timer_overflow)
     {
-      ym2612.OPN.lfo_timer = 0;
+      ym2612.OPN.lfo_timer -= ym2612.OPN.lfo_timer_overflow;
 
       /* There are 128 LFO steps */
       ym2612.OPN.lfo_cnt = ( ym2612.OPN.lfo_cnt + 1 ) & 127;
@@ -1346,7 +1344,7 @@ INLINE void update_phase_lfo_slot(FM_SLOT *SLOT, INT32 pms, UINT32 block_fnum)
     fc = (((block_fnum << 5) >> (7 - blk)) + SLOT->DT[kc]) & DT_MASK;
 
     /* update phase */
-    SLOT->phase += (fc * SLOT->mul) >> 1;
+    SLOT->phase += (fc * SLOT->mul);
   }
   else  /* LFO phase modulation  = zero */
   {
@@ -1385,16 +1383,16 @@ INLINE void update_phase_lfo_channel(FM_CH *CH)
 
     /* apply DETUNE & MUL operator specific values */
     finc = (fc + CH->SLOT[SLOT1].DT[kc]) & DT_MASK;
-    CH->SLOT[SLOT1].phase += (finc*CH->SLOT[SLOT1].mul) >> 1;
+    CH->SLOT[SLOT1].phase += (finc*CH->SLOT[SLOT1].mul);
 
     finc = (fc + CH->SLOT[SLOT2].DT[kc]) & DT_MASK;
-    CH->SLOT[SLOT2].phase += (finc*CH->SLOT[SLOT2].mul) >> 1;
+    CH->SLOT[SLOT2].phase += (finc*CH->SLOT[SLOT2].mul);
 
     finc = (fc + CH->SLOT[SLOT3].DT[kc]) & DT_MASK;
-    CH->SLOT[SLOT3].phase += (finc*CH->SLOT[SLOT3].mul) >> 1;
+    CH->SLOT[SLOT3].phase += (finc*CH->SLOT[SLOT3].mul);
 
     finc = (fc + CH->SLOT[SLOT4].DT[kc]) & DT_MASK;
-    CH->SLOT[SLOT4].phase += (finc*CH->SLOT[SLOT4].mul) >> 1;
+    CH->SLOT[SLOT4].phase += (finc*CH->SLOT[SLOT4].mul);
   }
   else  /* LFO phase modulation  = zero */
   {
@@ -1415,7 +1413,7 @@ INLINE void refresh_fc_eg_slot(FM_SLOT *SLOT , unsigned int fc , unsigned int kc
   fc &= DT_MASK;
 
   /* (frequency) phase increment counter */
-  SLOT->Incr = (fc * SLOT->mul) >> 1;
+  SLOT->Incr = (fc * SLOT->mul);
 
   /* ksr */
   kc = kc >> SLOT->KSR;
@@ -2071,16 +2069,14 @@ static inline void YM2612Update(int16_t *buffer, int length)
     /* advance LFO */
     advance_lfo();
 
-    /* advance envelope generator */
-    ym2612.OPN.eg_timer ++;
-
-    /* EG is updated every 3 samples */
+    ym2612.OPN.eg_timer += 2;
     if (ym2612.OPN.eg_timer >= 3)
     {
-      ym2612.OPN.eg_timer = 0;
+      ym2612.OPN.eg_timer -= 3;
       ym2612.OPN.eg_cnt++;
       advance_eg_channels(&ym2612.CH[0], ym2612.OPN.eg_cnt);
     }
+
     /* 14-bit accumulator channels outputs (range is -8192;+8191) */
     if (out_fm[0] > 8191) out_fm[0] = 8191;
     else if (out_fm[0] < -8192) out_fm[0] = -8192;
@@ -2145,7 +2141,7 @@ static inline void YM2612Update(int16_t *buffer, int length)
   }
 
   /* timer B control */
-  INTERNAL_TIMER_B(length);
+  INTERNAL_TIMER_B(length * 2);
 }
 
 void ym2612_run( int target) {
@@ -2168,7 +2164,7 @@ void ym2612_run( int target) {
 /* n = number  */
 /* a = address */
 /* v = value   */
-void YM2612Write(unsigned int a, unsigned int v,  int target)
+void YM2612Write_Direct(unsigned int a, unsigned int v, int target)
 {
   ym_log(__FUNCTION__," %06x : %02x",a,v);
 
@@ -2220,12 +2216,110 @@ void YM2612Write(unsigned int a, unsigned int v,  int target)
   }
 }
 
+extern int  md_audio_async_enabled(void);
+extern void md_audio_enqueue_ym(unsigned int a, unsigned int v, int target);
+
+typedef struct {
+  int     addr;
+  int     TA, TAL, TAC;
+  int     TB, TBL, TBC;
+  uint8_t mode;
+  uint8_t status;
+  int     clock;
+} ym_shadow_t;
+
+static ym_shadow_t s_ym_sh;
+
+void YM2612_SyncShadowFromChip(void)
+{
+  s_ym_sh.addr   = ym2612.OPN.ST.address;
+  s_ym_sh.TA     = ym2612.OPN.ST.TA;
+  s_ym_sh.TAL    = ym2612.OPN.ST.TAL;
+  s_ym_sh.TAC    = ym2612.OPN.ST.TAC;
+  s_ym_sh.TB     = ym2612.OPN.ST.TB;
+  s_ym_sh.TBL    = ym2612.OPN.ST.TBL;
+  s_ym_sh.TBC    = ym2612.OPN.ST.TBC;
+  s_ym_sh.mode   = ym2612.OPN.ST.mode;
+  s_ym_sh.status = ym2612.OPN.ST.status;
+  s_ym_sh.clock  = 0;
+}
+
+void YM2612_ShadowAdvance(int target)
+{
+  if (target <= s_ym_sh.clock) return;
+  const int div = AUDIO_FREQ_DIVISOR;
+  int steps = (target - s_ym_sh.clock) / div;
+  if (steps <= 0) return;
+  s_ym_sh.clock += steps * div;
+
+  if (s_ym_sh.mode & 0x01) {
+    s_ym_sh.TAC -= steps;
+    if (s_ym_sh.TAC <= 0) {
+      if (s_ym_sh.mode & 0x04) s_ym_sh.status |= 0x01;
+      int reload = (s_ym_sh.TAL > 0) ? s_ym_sh.TAL : 1024;
+      s_ym_sh.TAC = reload - ((-s_ym_sh.TAC) % reload);
+    }
+  }
+  if (s_ym_sh.mode & 0x02) {
+    s_ym_sh.TBC -= steps;
+    if (s_ym_sh.TBC <= 0) {
+      if (s_ym_sh.mode & 0x08) s_ym_sh.status |= 0x02;
+      int reload = (s_ym_sh.TBL > 0) ? s_ym_sh.TBL : (256 << 4);
+      s_ym_sh.TBC = reload - ((-s_ym_sh.TBC) % reload);
+    }
+  }
+}
+
+void YM2612_ShadowEndFrame(int end_clock)
+{
+  YM2612_ShadowAdvance(end_clock);
+  s_ym_sh.clock = 0;
+}
+
+void YM2612Write(unsigned int a, unsigned int v, int target)
+{
+  if (md_audio_async_enabled()) {
+    v &= 0xff;
+    if (a == 0) {
+      s_ym_sh.addr = v;
+    } else if (a == 2) {
+      s_ym_sh.addr = v | 0x100;
+    } else {
+      int addr = s_ym_sh.addr;
+      if (addr >= 0x24 && addr <= 0x27) {
+        YM2612_ShadowAdvance(target);
+        if (addr == 0x24) {
+          s_ym_sh.TA  = (s_ym_sh.TA & 0x03) | (((int)v) << 2);
+          s_ym_sh.TAL = 1024 - s_ym_sh.TA;
+        } else if (addr == 0x25) {
+          s_ym_sh.TA  = (s_ym_sh.TA & 0x3fc) | (v & 3);
+          s_ym_sh.TAL = 1024 - s_ym_sh.TA;
+        } else if (addr == 0x26) {
+          s_ym_sh.TB  = v;
+          s_ym_sh.TBL = (256 - v) << 4;
+        } else {
+          if ((v & 1) && !(s_ym_sh.mode & 1)) s_ym_sh.TAC = s_ym_sh.TAL;
+          if ((v & 2) && !(s_ym_sh.mode & 2)) s_ym_sh.TBC = s_ym_sh.TBL;
+          s_ym_sh.status &= (~v >> 4);
+          s_ym_sh.mode = (uint8_t)v;
+        }
+      }
+    }
+    md_audio_enqueue_ym(a, v, target);
+    return;
+  }
+  YM2612Write_Direct(a, v, target);
+}
+
 unsigned int YM2612Read(int target)
 {
-  // //Sync
+  if (md_audio_async_enabled()) {
+    YM2612_ShadowAdvance(target);
+    return s_ym_sh.status & 0xff;
+  }
   if (GWENESIS_AUDIO_ACCURATE == 1)
     ym2612_run(target);
-  ym_log(__FUNCTION__, "%02x",ym2612.OPN.ST.status & 0xff);
+  ym_log(__FUNCTION__, "%02x", ym2612.OPN.ST.status & 0xff);
   return ym2612.OPN.ST.status & 0xff;
 }
 
@@ -2245,7 +2339,7 @@ void YM2612Config(unsigned char dac_bits) //,unsigned int AUDIO_FREQ_DIVISOR)
       ym2612.OPN.pan[i] = bitmask;
     }
   }
-  ym2612.divisor = AUDIO_FREQ_DIVISOR;
+  ym2612.divisor = AUDIO_FREQ_DIVISOR * 2;
 }
 
 void YM2612SaveRegs(uint8_t *regs)
